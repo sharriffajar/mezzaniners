@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>mezzaniners Studio | Pure-Rust Mezzanine Video Encoders (WASM)</title>
+  <style>
+    :root {
+      --bg: #070709;
+      --panel: #0f1014;
+      --border: #1e2028;
+      --text: #e6e7ec;
+      --muted: #8a8f9e;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.14);
+      --ok: #34d399;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    .shell { max-width: 1040px; margin: 0 auto; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+    h1 { margin: 0 0 6px; font-size: 28px; font-weight: 700; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 14px; max-width: 680px; }
+    .badge {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--ok);
+      white-space: nowrap;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      display: block;
+      margin-bottom: 12px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .btn {
+      background: #171921;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: var(--accent-dim);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .btn:hover { border-color: #343846; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-family: var(--mono);
+    }
+    th, td {
+      padding: 9px 8px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    tr.active td { background: var(--accent-dim); }
+    tr { cursor: pointer; }
+    .hex-box {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #090a0d;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      overflow-x: auto;
+      white-space: pre;
+      color: #c8cdd9;
+      line-height: 1.65;
+    }
+    .footer {
+      margin-top: 20px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div>
+        <div class="eyebrow">NVM LAB / VENC-MEZZANINE</div>
+        <h1>mezzaniners</h1>
+        <p class="subtitle">Pure-Rust lossless and mezzanine video encoders (UtVideo, FFV1 v3 core, Apple ProRes 422 core) compiled to zero-dependency WebAssembly.</p>
+      </div>
+      <div class="badge" id="status">Loading WASM...</div>
+    </header>
+
+    <div class="grid">
+      <section class="panel">
+        <h2>Test Frame (320x240 RGB24)</h2>
+        <canvas id="src-canvas" width="320" height="240"></canvas>
+        <div class="row">
+          <button class="btn" id="btn-bars">Color Bars</button>
+          <button class="btn" id="btn-grad">Gradient</button>
+          <button class="btn" id="btn-noise">Checker + Noise</button>
+          <button class="btn primary" id="btn-run">Run All Codecs</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Compression Ratio &amp; Encode Time</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Codec</th>
+              <th>FourCC</th>
+              <th>Size</th>
+              <th>Ratio</th>
+              <th>Time</th>
+              <th>CRC-32</th>
+            </tr>
+          </thead>
+          <tbody id="results-body">
+            <tr><td colspan="6" style="color:var(--muted)">Waiting for WASM module...</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Byte-Level Frame Header Inspector <span id="insp-title" style="color:var(--accent)"></span></h2>
+      <div class="hex-box" id="hex-out">Select a row above after encoding to inspect the first 96 bytes of its frame packet.</div>
+    </section>
+
+    <footer class="footer">
+      <span>MIT / Apache-2.0</span>
+      <span>Zero external Rust crates</span>
+      <span>100% client-side WASM</span>
+    </footer>
+  </div>
+
+  <script>
+    const CODECS = [
+      { id: 0, name: "UtVideo Left (RGB24)" },
+      { id: 1, name: "UtVideo Median (RGB24)" },
+      { id: 2, name: "UtVideo Left (YUV420p)" },
+      { id: 3, name: "FFV1 v3 RangeCoder" },
+      { id: 4, name: "FFV1 v3 Golomb-Rice" },
+      { id: 5, name: "ProRes 422 Proxy" },
+      { id: 6, name: "ProRes 422 LT" },
+      { id: 7, name: "ProRes 422 Standard" },
+      { id: 8, name: "ProRes 422 HQ" },
+    ];
+
+    const W = 320, H = 240;
+    const canvas = document.getElementById("src-canvas");
+    const ctx = canvas.getContext("2d");
+    let wasm = null;
+    let lastResults = [];
+
+    function drawBars() {
+      const cols = ["#ebebeb","#ebeb10","#10ebeb","#10eb10","#eb10eb","#eb1010","#1010eb","#101010"];
+      const bw = W / cols.length;
+      for (let i = 0; i < cols.length; i++) {
+        ctx.fillStyle = cols[i];
+        ctx.fillRect(i * bw, 0, bw, H);
+      }
+      const g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, "rgba(0,0,0,0)");
+      g.addColorStop(1, "rgba(0,0,0,0.45)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    function drawGradient() {
+      const img = ctx.createImageData(W, H);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          img.data[i] = (x * 255) / W;
+          img.data[i + 1] = (y * 255) / H;
+          img.data[i + 2] = ((x + y) * 255) / (W + H);
+          img.data[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function drawNoise() {
+      const img = ctx.createImageData(W, H);
+      let s = 0x12345678;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          s = (s * 1664525 + 1013904223) >>> 0;
+          const n = (s >>> 24) & 0x3f;
+          const chk = ((x >> 4) + (y >> 4)) & 1 ? 190 : 45;
+          const i = (y * W + x) * 4;
+          img.data[i] = Math.min(255, chk + n);
+          img.data[i + 1] = Math.min(255, chk + (n >> 1));
+          img.data[i + 2] = Math.min(255, chk + n);
+          img.data[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function formatHex(bytes) {
+      const lines = [];
+      for (let off = 0; off < bytes.length; off += 16) {
+        const chunk = bytes.slice(off, off + 16);
+        const hex = Array.from(chunk).map(b => b.toString(16).padStart(2, "0")).join(" ");
+        const ascii = Array.from(chunk).map(b => (b >= 32 && b < 127) ? String.fromCharCode(b) : ".").join("");
+        lines.push(`${off.toString(16).padStart(4, "0")}: ${hex.padEnd(47, " ")}  |${ascii}|`);
+      }
+      return lines.join("\n");
+    }
+
+    function decodeFourcc(u32) {
+      return String.fromCharCode(
+        u32 & 0xff, (u32 >>> 8) & 0xff, (u32 >>> 16) & 0xff, (u32 >>> 24) & 0xff
+      );
+    }
+
+    function selectRow(idx) {
+      const rows = document.querySelectorAll("#results-body tr");
+      rows.forEach((r, i) => r.classList.toggle("active", i === idx));
+      const res = lastResults[idx];
+      if (!res) return;
+      document.getElementById("insp-title").textContent = `(${res.name} / ${res.fourcc})`;
+      document.getElementById("hex-out").textContent = formatHex(res.head);
+    }
+
+    function runAll() {
+      if (!wasm) return;
+      const rgba = ctx.getImageData(0, 0, W, H).data;
+      const rgbLen = W * H * 3;
+      const ptr = wasm.wasm_alloc(rgbLen);
+      const mem = new Uint8Array(wasm.memory.buffer);
+      for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+        mem[ptr + j] = rgba[i];
+        mem[ptr + j + 1] = rgba[i + 1];
+        mem[ptr + j + 2] = rgba[i + 2];
+      }
+
+      lastResults = [];
+      const tbody = document.getElementById("results-body");
+      tbody.innerHTML = "";
+
+      CODECS.forEach((c, idx) => {
+        const t0 = performance.now();
+        const size = wasm.wasm_encode_rgb24(ptr, W, H, c.id);
+        const dt = performance.now() - t0;
+        const crc = (wasm.wasm_last_crc32() >>> 0).toString(16).padStart(8, "0");
+        const fourcc = decodeFourcc(wasm.wasm_last_fourcc_u32() >>> 0);
+        const pPtr = wasm.wasm_last_packet_ptr();
+        const headLen = Math.min(96, size);
+        const head = new Uint8Array(wasm.memory.buffer, pPtr, headLen).slice();
+        const ratio = (rgbLen / Math.max(1, size)).toFixed(2) + "x";
+
+        lastResults.push({ name: c.name, fourcc, size, ratio, dt, crc, head });
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${c.name}</td><td>${fourcc}</td><td>${size.toLocaleString()} B</td><td>${ratio}</td><td>${dt.toFixed(2)} ms</td><td>0x${crc}</td>`;
+        tr.onclick = () => selectRow(idx);
+        tbody.appendChild(tr);
+      });
+
+      wasm.wasm_free(ptr, rgbLen);
+      selectRow(0);
+    }
+
+    document.getElementById("btn-bars").onclick = () => { drawBars(); runAll(); };
+    document.getElementById("btn-grad").onclick = () => { drawGradient(); runAll(); };
+    document.getElementById("btn-noise").onclick = () => { drawNoise(); runAll(); };
+    document.getElementById("btn-run").onclick = runAll;
+
+    drawBars();
+    WebAssembly.instantiateStreaming(fetch("mezzaniners_web.wasm"), {})
+      .then(res => {
+        wasm = res.instance.exports;
+        document.getElementById("status").textContent = "WASM Ready";
+        runAll();
+      })
+      .catch(err => {
+        document.getElementById("status").textContent = "WASM Load Error";
+        document.getElementById("status").style.color = "#f87171";
+        console.error(err);
+      });
+  </script>
+</body>
+</html>

@@ -5,6 +5,7 @@ members = [
     "crates/mezzaniners-core",
     "crates/mezzaniners-capi",
     "crates/mezzaniners-diff-test",
+    "crates/mezzaniners-web",
 ]
 
 [workspace.package]

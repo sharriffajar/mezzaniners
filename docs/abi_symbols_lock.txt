@@ -1,2 +1,7 @@
-# No local system library installed for prefix internal.
-# Add locked ABI symbols here once upstream reference is audited.
+# Locked C ABI symbols exported by libmezzanine.so.0
+mezzaniners_encode_ffv1_yuv
+mezzaniners_encode_prores_yuv422
+mezzaniners_encode_utvideo_rgb
+mezzaniners_encode_utvideo_yuv
+mezzaniners_free_buffer
+mezzaniners_version

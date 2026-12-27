@@ -1,0 +1,13 @@
+[package]
+name = "mezzaniners-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency WASM mezzanine encoder comparator for mezzaniners"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mezzaniners-core.workspace = true

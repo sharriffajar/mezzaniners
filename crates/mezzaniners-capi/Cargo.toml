@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "C ABI layer (libmezzanine.so.0) for mezzaniners"
 
 [lib]
+name = "mezzanine"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
