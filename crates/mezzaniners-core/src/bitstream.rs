@@ -1,11 +1,11 @@
-//! Safe bitstream I/O and CRC-32/IEEE helpers for mezzanine codecs.
+//! Safe bitstream I/O and CRC-32/IEEE helpers (slicing-by-8) for mezzanine codecs.
 
 /// Standard IEEE 802.3 CRC-32 polynomial (reflected).
 const CRC32_POLY: u32 = 0xEDB8_8320;
 
-/// Precomputed CRC-32/IEEE lookup table (256 entries).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Precomputed slicing-by-8 CRC-32/IEEE lookup tables (8 x 256 = 8 KB).
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -18,42 +18,63 @@ const CRC32_TABLE: [u32; 256] = {
             }
             j += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-/// Computes CRC-32/IEEE checksum over `data`.
+/// Internal slicing-by-8 CRC-32 core using raw initial state (no pre/post XOR).
+#[inline]
+fn crc32_raw_slicing8(mut crc: u32, data: &[u8]) -> u32 {
+    let chunks = data.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
+    }
+    crc
+}
+
+/// Computes CRC-32/IEEE checksum over `data` using slicing-by-8.
 #[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc32_ieee_update(0, data)
 }
 
-/// Incrementally updates a CRC-32/IEEE checksum.
+/// Incrementally updates a CRC-32/IEEE checksum using slicing-by-8.
 #[inline]
 pub fn crc32_ieee_update(prev_crc: u32, data: &[u8]) -> u32 {
-    let mut crc = !prev_crc;
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    !crc32_raw_slicing8(!prev_crc, data)
 }
 
-/// Computes the FFV1 CRC-32 (standard MPEG-2 / big-endian bit order polynomial `0x04C1_1DB7`).
-/// Note: FFV1 v3 specification uses the reflected IEEE CRC-32 on the slice payload
-/// (with initial value `0`, matching `av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, buf, len)`).
+/// Computes the FFV1 CRC-32 (reflected IEEE polynomial with init=0, no final XOR,
+/// matching `av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, buf, len)`).
 #[inline]
 pub fn ffv1_crc32(data: &[u8]) -> u32 {
-    // FFmpeg's `av_crc(AV_CRC_32_IEEE, 0, ...)` uses the reflected polynomial 0xEDB88320
-    // with init=0 and no final XOR (equivalent to !crc32_ieee_raw).
-    let mut crc = 0u32;
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    crc
+    crc32_raw_slicing8(0, data)
 }
 
 /// MSB-first bit writer backed by a `Vec<u8>`.
@@ -146,9 +167,7 @@ impl BitWriter {
 
 /// LSB-first bit writer (used by UtVideo Huffman coding, packed into 32-bit LE words).
 ///
-/// UtVideo stores Huffman codewords MSB-first inside little-endian 32-bit words
-/// (equivalent to reading bits from the MSB of each LE u32 in FFmpeg's `init_get_bits`
-/// after `bswap32`, i.e., `GET_BITS_LE` in UtVideo).
+/// UtVideo stores Huffman codewords MSB-first inside little-endian 32-bit words.
 #[derive(Debug, Default, Clone)]
 pub struct LeWordBitWriter {
     buf: Vec<u8>,
@@ -171,13 +190,9 @@ impl LeWordBitWriter {
     #[inline]
     pub fn put_bits_msb(&mut self, nbits: u32, value: u32) {
         debug_assert!(nbits <= 25);
-        if nbits == 0 {
-            return;
-        }
-        let mask = (1u64 << nbits) - 1;
-        self.bit_buf = (self.bit_buf << nbits) | (u64::from(value) & mask);
+        self.bit_buf = (self.bit_buf << nbits) | u64::from(value);
         self.bits_in_buf += nbits;
-        while self.bits_in_buf >= 32 {
+        if self.bits_in_buf >= 32 {
             self.bits_in_buf -= 32;
             let word = (self.bit_buf >> self.bits_in_buf) as u32;
             self.buf.extend_from_slice(&word.to_le_bytes());
@@ -264,10 +279,31 @@ impl<'a> BitReader<'a> {
 mod tests {
     use super::*;
 
+    fn crc32_ref_bytewise(mut crc: u32, data: &[u8]) -> u32 {
+        for &b in data {
+            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
+        }
+        crc
+    }
+
     #[test]
     fn crc32_ieee_known_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn crc32_slicing8_matches_bytewise_all_lengths() {
+        let buf: Vec<u8> = (0..129).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        for len in 0..=buf.len() {
+            let s = &buf[..len];
+            assert_eq!(crc32_raw_slicing8(0, s), crc32_ref_bytewise(0, s));
+            assert_eq!(
+                !crc32_raw_slicing8(!0, s),
+                !crc32_ref_bytewise(!0, s)
+            );
+        }
     }
 
     #[test]

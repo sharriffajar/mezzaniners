@@ -133,25 +133,34 @@ fn median3(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
-/// Encodes a single byte plane using UtVideo's spatial prediction into residuals.
-fn predict_plane(
+/// Encodes a single byte plane using UtVideo's spatial prediction directly into `out`,
+/// updating `counts` in the same pass to avoid a second scan over residuals.
+fn predict_plane_and_count(
     src: &[u8],
     width: usize,
     height: usize,
     prediction: UtVideoPrediction,
     out: &mut Vec<u8>,
+    counts: &mut [u64; 256],
 ) {
-    out.clear();
-    out.reserve(width * height);
     match prediction {
         UtVideoPrediction::None => {
             out.extend_from_slice(src);
+            for &b in src {
+                counts[b as usize] += 1;
+            }
         }
         UtVideoPrediction::Left => {
-            if !src.is_empty() {
-                out.push(src[0].wrapping_sub(0x80));
-                for i in 1..src.len() {
-                    out.push(src[i].wrapping_sub(src[i - 1]));
+            if let Some((&first, rest)) = src.split_first() {
+                let r0 = first.wrapping_sub(0x80);
+                out.push(r0);
+                counts[r0 as usize] += 1;
+                let mut prev = first;
+                for &cur in rest {
+                    let r = cur.wrapping_sub(prev);
+                    out.push(r);
+                    counts[r as usize] += 1;
+                    prev = cur;
                 }
             }
         }
@@ -159,21 +168,27 @@ fn predict_plane(
             for y in 0..height {
                 let row = &src[y * width..(y + 1) * width];
                 if y == 0 {
-                    // First row uses left predictor (with first pixel = 0x80 predictor in UtVideo).
-                    out.push(row[0].wrapping_sub(0x80));
+                    let r0 = row[0].wrapping_sub(0x80);
+                    out.push(r0);
+                    counts[r0 as usize] += 1;
                     for x in 1..width {
-                        out.push(row[x].wrapping_sub(row[x - 1]));
+                        let r = row[x].wrapping_sub(row[x - 1]);
+                        out.push(r);
+                        counts[r as usize] += 1;
                     }
                 } else {
                     let prev_row = &src[(y - 1) * width..y * width];
-                    // First column predicts from top.
-                    out.push(row[0].wrapping_sub(prev_row[0]));
+                    let r0 = row[0].wrapping_sub(prev_row[0]);
+                    out.push(r0);
+                    counts[r0 as usize] += 1;
                     for x in 1..width {
                         let left = i32::from(row[x - 1]);
                         let top = i32::from(prev_row[x]);
                         let tl = i32::from(prev_row[x - 1]);
                         let pred = median3(left, top, left + top - tl) as u8;
-                        out.push(row[x].wrapping_sub(pred));
+                        let r = row[x].wrapping_sub(pred);
+                        out.push(r);
+                        counts[r as usize] += 1;
                     }
                 }
             }
@@ -383,6 +398,7 @@ fn encode_plane(
     let slices = (config.slices.max(1) as usize).min(height.max(1));
     let mut residuals = Vec::with_capacity(width * height);
     let mut slice_ranges = Vec::with_capacity(slices);
+    let mut counts = [0u64; 256];
 
     for s in 0..slices {
         let y0 = (height * s) / slices;
@@ -390,17 +406,17 @@ fn encode_plane(
         let slice_h = y1 - y0;
         let slice_src = &plane_data[y0 * width..y1 * width];
         let start = residuals.len();
-        let mut slice_res = Vec::with_capacity(width * slice_h);
-        predict_plane(slice_src, width, slice_h, config.prediction, &mut slice_res);
-        residuals.extend_from_slice(&slice_res);
+        predict_plane_and_count(
+            slice_src,
+            width,
+            slice_h,
+            config.prediction,
+            &mut residuals,
+            &mut counts,
+        );
         slice_ranges.push(start..residuals.len());
     }
 
-    // Count symbol frequencies across all slices of this plane.
-    let mut counts = [0u64; 256];
-    for &b in &residuals {
-        counts[b as usize] += 1;
-    }
     let (lengths, codes) = build_huffman_table(&counts);
     let distinct = counts.iter().filter(|&&c| c > 0).count();
 

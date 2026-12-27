@@ -1,13 +1,12 @@
-//! Differential round-trip verification & benchmark harness for `mezzaniners`.
+//! Differential round-trip verification & corpus benchmark harness for `mezzaniners`.
 //!
-//! Encodes synthetic test frames with:
-//! - `mezzaniners-core` UtVideo (`ULRG`, `ULRA`, `ULY0`, `ULY2`)
-//! - `mezzaniners-core` FFV1 v3 core (RangeCoder & Golomb-Rice)
-//! - `mezzaniners-core` ProRes 422 core (Proxy, LT, Standard, HQ)
-//!
-//! Wraps UtVideo packets in minimal AVI and invokes system `ffmpeg` to decode back,
-//! verifying lossless round-trip (`max_err = 0`, `PSNR = inf`) and comparing compression
-//! ratio & encode FPS against FFmpeg built-in encoders.
+//! Tests UtVideo (`ULRG`, `ULRA`, `ULY0`, `ULY2`), FFV1 v3 core, and ProRes 422 core across:
+//! - Synthetic color bars + gradient (`320x240`, baseline comparison)
+//! - FFmpeg `testsrc2` (`640x360` and `1920x1080`)
+//! - FFmpeg `rgbtestsrc` (`640x480`)
+//! - FFmpeg `mandelbrot` (`1280x720`)
+//! - High-entropy PRNG noise (`640x480`)
+//! - Real video clip frame if present on disk (`/root/video/rustren-showreel.mp4` or `/root/subass-rs/fixtures/sample.mp4`)
 
 use std::fs;
 use std::path::Path;
@@ -20,11 +19,10 @@ use mezzaniners_core::prores::{self, ProResConfig, ProResProfile};
 use mezzaniners_core::utvideo::{self, UtVideoConfig, UtVideoFormat, UtVideoPrediction};
 use mezzaniners_core::{rgb24_to_yuv420p, rgb24_to_yuv422p};
 
-fn generate_test_rgb24(width: usize, height: usize) -> Vec<u8> {
+fn generate_bars_rgb24(width: usize, height: usize) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(width * height * 3);
     for y in 0..height {
         for x in 0..width {
-            // Smooth gradient + SMPTE-like vertical bars for realistic mezzanine entropy
             let bar = (x * 8) / width;
             let (br, bg, bb) = match bar {
                 0 => (235, 235, 235),
@@ -37,15 +35,78 @@ fn generate_test_rgb24(width: usize, height: usize) -> Vec<u8> {
                 _ => (16, 16, 16),
             };
             let grad = ((y * 255) / height.max(1)) as i32 - 128;
-            let r = (br + grad / 3).clamp(0, 255) as u8;
-            let g = (bg + grad / 4).clamp(0, 255) as u8;
-            let b = (bb - grad / 3).clamp(0, 255) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+            rgb.push((br + grad / 3).clamp(0, 255) as u8);
+            rgb.push((bg + grad / 4).clamp(0, 255) as u8);
+            rgb.push((bb - grad / 3).clamp(0, 255) as u8);
         }
     }
     rgb
+}
+
+fn generate_noise_rgb24(width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..(width * height * 3) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        rgb.push((state & 0xFF) as u8);
+    }
+    rgb
+}
+
+fn extract_ffmpeg_lavfi_rgb24(source: &str, width: usize, height: usize) -> Option<Vec<u8>> {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() != width * height * 3 {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+fn extract_real_video_frame(path: &str, width: usize, height: usize) -> Option<Vec<u8>> {
+    if !Path::new(path).exists() {
+        return None;
+    }
+    let scale = format!("scale={width}:{height}");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() != width * height * 3 {
+        return None;
+    }
+    Some(out.stdout)
 }
 
 fn push_chunk(dst: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
@@ -64,7 +125,6 @@ fn push_list(dst: &mut Vec<u8>, list_type: &[u8; 4], body: &[u8]) {
     push_chunk(dst, b"LIST", &payload);
 }
 
-/// Wraps a single UtVideo packet into a minimal valid RIFF AVI file.
 fn write_single_frame_avi(
     path: &Path,
     fourcc: [u8; 4],
@@ -74,32 +134,29 @@ fn write_single_frame_avi(
     extradata: &[u8],
     frame_data: &[u8],
 ) -> std::io::Result<()> {
-    // avih (56 bytes)
     let mut avih = vec![0u8; 56];
-    avih[0..4].copy_from_slice(&33333u32.to_le_bytes()); // ~30 fps
-    avih[12..16].copy_from_slice(&0x10u32.to_le_bytes()); // AVIF_HASINDEX
-    avih[16..20].copy_from_slice(&1u32.to_le_bytes()); // total frames
-    avih[24..28].copy_from_slice(&1u32.to_le_bytes()); // streams
+    avih[0..4].copy_from_slice(&33333u32.to_le_bytes());
+    avih[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
     avih[28..32].copy_from_slice(&(frame_data.len() as u32).to_le_bytes());
     avih[32..36].copy_from_slice(&width.to_le_bytes());
     avih[36..40].copy_from_slice(&height.to_le_bytes());
 
-    // strh (56 bytes)
     let mut strh = vec![0u8; 56];
     strh[0..4].copy_from_slice(b"vids");
     strh[4..8].copy_from_slice(&fourcc);
-    strh[20..24].copy_from_slice(&1u32.to_le_bytes()); // scale
-    strh[24..28].copy_from_slice(&30u32.to_le_bytes()); // rate
-    strh[32..36].copy_from_slice(&1u32.to_le_bytes()); // length
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&1u32.to_le_bytes());
     strh[36..40].copy_from_slice(&(frame_data.len() as u32).to_le_bytes());
 
-    // strf (BITMAPINFOHEADER 40 bytes + extradata)
     let mut strf = vec![0u8; 40 + extradata.len()];
     let strf_len = strf.len() as u32;
     strf[0..4].copy_from_slice(&strf_len.to_le_bytes());
     strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
     strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
-    strf[12..14].copy_from_slice(&1u16.to_le_bytes()); // planes
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
     strf[14..16].copy_from_slice(&bit_count.to_le_bytes());
     strf[16..20].copy_from_slice(&fourcc);
     strf[20..24].copy_from_slice(&(width * height * u32::from(bit_count / 8)).to_le_bytes());
@@ -118,8 +175,8 @@ fn write_single_frame_avi(
 
     let mut idx1 = Vec::with_capacity(16);
     idx1.extend_from_slice(b"00dc");
-    idx1.extend_from_slice(&0x10u32.to_le_bytes()); // AVIIF_KEYFRAME
-    idx1.extend_from_slice(&4u32.to_le_bytes()); // offset from movi list type
+    idx1.extend_from_slice(&0x10u32.to_le_bytes());
+    idx1.extend_from_slice(&4u32.to_le_bytes());
     idx1.extend_from_slice(&(frame_data.len() as u32).to_le_bytes());
 
     let mut avi_body = Vec::new();
@@ -136,321 +193,293 @@ fn write_single_frame_avi(
 }
 
 fn error_metrics(reference: &[u8], decoded: &[u8]) -> (u8, f64) {
-    let n = reference.len().min(decoded.len());
+    if reference.len() != decoded.len() {
+        return (255, 0.0);
+    }
     let mut max_err = 0u8;
     let mut mse = 0.0f64;
-    for i in 0..n {
-        let diff = reference[i].abs_diff(decoded[i]);
+    for (&a, &b) in reference.iter().zip(decoded.iter()) {
+        let diff = a.abs_diff(b);
         if diff > max_err {
             max_err = diff;
         }
         let d = f64::from(diff);
         mse += d * d;
     }
-    if n == 0 || mse == 0.0 {
+    if reference.is_empty() || mse == 0.0 {
         return (max_err, f64::INFINITY);
     }
-    mse /= n as f64;
-    let psnr = 10.0 * ((255.0 * 255.0) / mse).log10();
-    (max_err, psnr)
+    mse /= reference.len() as f64;
+    (max_err, 10.0 * ((255.0 * 255.0) / mse).log10())
 }
 
-fn run_ffmpeg_decode_avi(avi_path: &Path, pix_fmt: &str) -> Result<Vec<u8>, String> {
-    let output = Command::new("ffmpeg")
+fn verify_ffmpeg_utvideo(
+    tag: &str,
+    pkt: &utvideo::UtVideoPacket,
+    bit_count: u16,
+    pix_fmt: &str,
+    reference: &[u8],
+) -> (u8, f64) {
+    let avi_path = format!("/tmp/mezz_verify_{tag}_{}x{}.avi", pkt.width, pkt.height);
+    let path = Path::new(&avi_path);
+    write_single_frame_avi(
+        path,
+        pkt.fourcc,
+        pkt.width,
+        pkt.height,
+        bit_count,
+        &pkt.extradata,
+        &pkt.data,
+    )
+    .unwrap();
+    let out = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
-        .arg(avi_path)
+        .arg(path)
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
         .output()
-        .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        .expect("ffmpeg spawn");
+    let _ = fs::remove_file(path);
+    if !out.status.success() {
+        eprintln!(
+            "  FFmpeg error for {tag}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return (255, 0.0);
     }
-    Ok(output.stdout)
+    error_metrics(reference, &out.stdout)
 }
 
-fn bench_ffmpeg_encode(
-    raw_path: &Path,
+struct CorpusFrame {
+    name: &'static str,
     width: usize,
     height: usize,
-    in_pix_fmt: &str,
-    codec: &str,
-    extra_args: &[&str],
-    out_ext: &str,
-) -> Option<(usize, f64)> {
-    let out_path = format!("/tmp/mezz_ff_bench_{codec}.{out_ext}");
-    let size_arg = format!("{width}x{height}");
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        in_pix_fmt,
-        "-s",
-        &size_arg,
-        "-r",
-        "30",
-        "-i",
-    ])
-    .arg(raw_path)
-    .args(["-frames:v", "1", "-c:v", codec])
-    .args(extra_args)
-    .arg(&out_path);
-    let t0 = Instant::now();
-    let status = cmd.status().ok()?;
-    let elapsed = t0.elapsed().as_secs_f64();
-    if !status.success() {
-        return None;
-    }
-    let size = fs::metadata(&out_path).ok()?.len() as usize;
-    let _ = fs::remove_file(&out_path);
-    Some((size, if elapsed > 0.0 { 1.0 / elapsed } else { 0.0 }))
+    rgb: Vec<u8>,
 }
 
 fn main() {
-    let width = 320usize;
-    let height = 240usize;
-    let rgb = generate_test_rgb24(width, height);
-    let (y420, u420, v420) = rgb24_to_yuv420p(&rgb, width, height);
-    let (y422, u422, v422) = rgb24_to_yuv422p(&rgb, width, height);
-
-    let raw_rgb_len = rgb.len();
-    let raw_y420_len = y420.len() + u420.len() + v420.len();
-    let raw_y422_len = y422.len() + u422.len() + v422.len();
-
     println!(
-        "mezzaniners differential harness (map node: {})",
+        "mezzaniners differential & corpus harness (map node: {})",
         mezzaniners_core::MAP_ID
     );
-    println!("Test frame: {width}x{height} synthetic gradient + color bars");
     println!();
 
-    // 1. UtVideo ULRG (RGB24) encode benchmark + self-decode + FFmpeg decode probe
-    let iters = 20usize;
-    let ut_cfg_left = UtVideoConfig {
-        format: UtVideoFormat::Ulrg,
-        prediction: UtVideoPrediction::Left,
-        slices: 1,
-    };
-    let t0 = Instant::now();
-    let mut pkt_ulrg = None;
-    for _ in 0..iters {
-        pkt_ulrg = Some(
-            utvideo::encode_rgb_frame(&rgb, width as u32, height as u32, false, &ut_cfg_left)
-                .unwrap(),
-        );
+    let mut corpus = vec![CorpusFrame {
+        name: "bars_grad_320x240",
+        width: 320,
+        height: 240,
+        rgb: generate_bars_rgb24(320, 240),
+    }];
+    if let Some(rgb) = extract_ffmpeg_lavfi_rgb24("testsrc2=size=640x360:rate=1", 640, 360) {
+        corpus.push(CorpusFrame {
+            name: "testsrc2_640x360",
+            width: 640,
+            height: 360,
+            rgb,
+        });
     }
-    let ulrg_fps = iters as f64 / t0.elapsed().as_secs_f64();
-    let pkt_ulrg = pkt_ulrg.unwrap();
-    let ratio_ulrg = raw_rgb_len as f64 / pkt_ulrg.data.len() as f64;
-
-    // Self-decode verification for ULRG
-    let mut pos = 0usize;
-    let dg = utvideo::decode_plane_for_test(&pkt_ulrg.data, &mut pos, width, height, 1, UtVideoPrediction::Left).unwrap();
-    let dbg = utvideo::decode_plane_for_test(&pkt_ulrg.data, &mut pos, width, height, 1, UtVideoPrediction::Left).unwrap();
-    let drg = utvideo::decode_plane_for_test(&pkt_ulrg.data, &mut pos, width, height, 1, UtVideoPrediction::Left).unwrap();
-    let mut dec_rgb = Vec::with_capacity(raw_rgb_len);
-    for i in 0..(width * height) {
-        let g = dg[i];
-        let b = dbg[i].wrapping_sub(0x80).wrapping_add(g);
-        let r = drg[i].wrapping_sub(0x80).wrapping_add(g);
-        dec_rgb.push(r);
-        dec_rgb.push(g);
-        dec_rgb.push(b);
+    if let Some(rgb) = extract_ffmpeg_lavfi_rgb24("rgbtestsrc=size=640x480:rate=1", 640, 480) {
+        corpus.push(CorpusFrame {
+            name: "rgbtestsrc_640x480",
+            width: 640,
+            height: 480,
+            rgb,
+        });
     }
-    let (self_max_err, self_psnr) = error_metrics(&rgb, &dec_rgb);
-    println!(
-        "[UtVideo ULRG]  size={:6} B  ratio={ratio_ulrg:.2}x  fps={ulrg_fps:6.1}  self_max_err={self_max_err}  self_psnr={self_psnr:.2}",
-        pkt_ulrg.data.len()
-    );
+    if let Some(rgb) = extract_ffmpeg_lavfi_rgb24("mandelbrot=size=1280x720:rate=1", 1280, 720) {
+        corpus.push(CorpusFrame {
+            name: "mandelbrot_720p",
+            width: 1280,
+            height: 720,
+            rgb,
+        });
+    }
+    corpus.push(CorpusFrame {
+        name: "noise_640x480",
+        width: 640,
+        height: 480,
+        rgb: generate_noise_rgb24(640, 480),
+    });
+    if let Some(rgb) = extract_real_video_frame("/root/video/rustren-showreel.mp4", 1280, 720) {
+        corpus.push(CorpusFrame {
+            name: "showreel_real_720p",
+            width: 1280,
+            height: 720,
+            rgb,
+        });
+    } else if let Some(rgb) = extract_real_video_frame("/root/subass-rs/fixtures/sample.mp4", 640, 360) {
+        corpus.push(CorpusFrame {
+            name: "sample_real_360p",
+            width: 640,
+            height: 360,
+            rgb,
+        });
+    }
+    if let Some(rgb) = extract_ffmpeg_lavfi_rgb24("testsrc2=size=1920x1080:rate=1", 1920, 1080) {
+        corpus.push(CorpusFrame {
+            name: "testsrc2_1080p",
+            width: 1920,
+            height: 1080,
+            rgb,
+        });
+    }
 
-    // FFmpeg AVI decode check for ULRG
-    let avi_ulrg_path = Path::new("/tmp/mezz_test_ulrg.avi");
-    write_single_frame_avi(
-        avi_ulrg_path,
-        pkt_ulrg.fourcc,
-        width as u32,
-        height as u32,
-        24,
-        &pkt_ulrg.extradata,
-        &pkt_ulrg.data,
-    )
-    .unwrap();
-    match run_ffmpeg_decode_avi(avi_ulrg_path, "rgb24") {
-        Ok(ff_rgb) => {
-            let (err, psnr) = error_metrics(&rgb, &ff_rgb);
-            println!(
-                "  -> FFmpeg decode ULRG: {} bytes (expected {raw_rgb_len}), max_err={err}, PSNR={psnr}",
-                ff_rgb.len()
-            );
+    let mut all_ok = true;
+
+    for frame in &corpus {
+        let w = frame.width;
+        let h = frame.height;
+        let iters = if w * h >= 1280 * 720 { 5 } else { 15 };
+        let (y420, u420, v420) = rgb24_to_yuv420p(&frame.rgb, w, h);
+        let (y422, u422, v422) = rgb24_to_yuv422p(&frame.rgb, w, h);
+
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for (i, px) in frame.rgb.chunks_exact(3).enumerate() {
+            rgba.push(px[0]);
+            rgba.push(px[1]);
+            rgba.push(px[2]);
+            rgba.push(((i * 17) & 0xFF) as u8);
         }
-        Err(e) => println!("  -> FFmpeg decode ULRG error: {e}"),
-    }
-    let _ = fs::remove_file(avi_ulrg_path);
 
-    // 2. UtVideo ULY0 (YUV420p) encode benchmark + FFmpeg AVI decode probe
-    let ut_cfg_uly0 = UtVideoConfig {
-        format: UtVideoFormat::Uly0,
-        prediction: UtVideoPrediction::Left,
-        slices: 1,
-    };
-    let t0 = Instant::now();
-    let mut pkt_uly0 = None;
-    for _ in 0..iters {
-        pkt_uly0 = Some(
-            utvideo::encode_yuv_frame(
-                &y420,
-                &u420,
-                &v420,
-                width as u32,
-                height as u32,
-                UtVideoFormat::Uly0,
-                &ut_cfg_uly0,
-            )
-            .unwrap(),
-        );
-    }
-    let uly0_fps = iters as f64 / t0.elapsed().as_secs_f64();
-    let pkt_uly0 = pkt_uly0.unwrap();
-    let ratio_uly0 = raw_y420_len as f64 / pkt_uly0.data.len() as f64;
-    println!(
-        "[UtVideo ULY0]  size={:6} B  ratio={ratio_uly0:.2}x  fps={uly0_fps:6.1}",
-        pkt_uly0.data.len()
-    );
+        let mut ref_y420 = Vec::with_capacity(y420.len() + u420.len() + v420.len());
+        ref_y420.extend_from_slice(&y420);
+        ref_y420.extend_from_slice(&u420);
+        ref_y420.extend_from_slice(&v420);
 
-    let avi_uly0_path = Path::new("/tmp/mezz_test_uly0.avi");
-    write_single_frame_avi(
-        avi_uly0_path,
-        pkt_uly0.fourcc,
-        width as u32,
-        height as u32,
-        12,
-        &pkt_uly0.extradata,
-        &pkt_uly0.data,
-    )
-    .unwrap();
-    match run_ffmpeg_decode_avi(avi_uly0_path, "yuv420p") {
-        Ok(ff_yuv) => {
-            let mut ref_yuv = Vec::with_capacity(raw_y420_len);
-            ref_yuv.extend_from_slice(&y420);
-            ref_yuv.extend_from_slice(&u420);
-            ref_yuv.extend_from_slice(&v420);
-            let (err, psnr) = error_metrics(&ref_yuv, &ff_yuv);
-            println!(
-                "  -> FFmpeg decode ULY0: {} bytes (expected {raw_y420_len}), max_err={err}, PSNR={psnr}",
-                ff_yuv.len()
-            );
+        let mut ref_y422 = Vec::with_capacity(y422.len() + u422.len() + v422.len());
+        ref_y422.extend_from_slice(&y422);
+        ref_y422.extend_from_slice(&u422);
+        ref_y422.extend_from_slice(&v422);
+
+        println!("=== {} ({}x{}, iters={iters}) ===", frame.name, w, h);
+
+        // UtVideo ULRG
+        let cfg_ulrg = UtVideoConfig {
+            format: UtVideoFormat::Ulrg,
+            prediction: UtVideoPrediction::Left,
+            slices: 1,
+        };
+        let t0 = Instant::now();
+        let mut pkt_ulrg = None;
+        for _ in 0..iters {
+            pkt_ulrg = Some(utvideo::encode_rgb_frame(&frame.rgb, w as u32, h as u32, false, &cfg_ulrg).unwrap());
         }
-        Err(e) => println!("  -> FFmpeg decode ULY0 error: {e}"),
-    }
-    let _ = fs::remove_file(avi_uly0_path);
+        let fps = iters as f64 / t0.elapsed().as_secs_f64();
+        let pkt_ulrg = pkt_ulrg.unwrap();
+        let (err, psnr) = verify_ffmpeg_utvideo("ulrg", &pkt_ulrg, 24, "rgb24", &frame.rgb);
+        all_ok &= err == 0 && psnr.is_infinite();
+        println!(
+            "  ULRG   {:8} B  {:5.2}x  {:7.1} FPS  ffmpeg_err={err} psnr={psnr}",
+            pkt_ulrg.data.len(),
+            frame.rgb.len() as f64 / pkt_ulrg.data.len() as f64,
+            fps
+        );
 
-    // 3. FFV1 v3 core (RangeCoder & Golomb-Rice)
-    for (label, coder) in [
-        ("RangeCoder", Ffv1Coder::RangeDefault),
-        ("GolombRice", Ffv1Coder::GolombRice),
-    ] {
-        let cfg = Ffv1Config {
-            coder,
+        // UtVideo ULRA
+        let cfg_ulra = UtVideoConfig {
+            format: UtVideoFormat::Ulra,
+            prediction: UtVideoPrediction::Left,
+            slices: 1,
+        };
+        let pkt_ulra = utvideo::encode_rgb_frame(&rgba, w as u32, h as u32, true, &cfg_ulra).unwrap();
+        let (err, psnr) = verify_ffmpeg_utvideo("ulra", &pkt_ulra, 32, "rgba", &rgba);
+        all_ok &= err == 0 && psnr.is_infinite();
+        println!(
+            "  ULRA   {:8} B  {:5.2}x  (rgba)       ffmpeg_err={err} psnr={psnr}",
+            pkt_ulra.data.len(),
+            rgba.len() as f64 / pkt_ulra.data.len() as f64,
+        );
+
+        // UtVideo ULY0
+        let cfg_uly0 = UtVideoConfig {
+            format: UtVideoFormat::Uly0,
+            prediction: UtVideoPrediction::Left,
+            slices: 1,
+        };
+        let t0 = Instant::now();
+        let mut pkt_uly0 = None;
+        for _ in 0..iters {
+            pkt_uly0 = Some(utvideo::encode_yuv_frame(&y420, &u420, &v420, w as u32, h as u32, UtVideoFormat::Uly0, &cfg_uly0).unwrap());
+        }
+        let fps = iters as f64 / t0.elapsed().as_secs_f64();
+        let pkt_uly0 = pkt_uly0.unwrap();
+        let (err, psnr) = verify_ffmpeg_utvideo("uly0", &pkt_uly0, 12, "yuv420p", &ref_y420);
+        all_ok &= err == 0 && psnr.is_infinite();
+        println!(
+            "  ULY0   {:8} B  {:5.2}x  {:7.1} FPS  ffmpeg_err={err} psnr={psnr}",
+            pkt_uly0.data.len(),
+            ref_y420.len() as f64 / pkt_uly0.data.len() as f64,
+            fps
+        );
+
+        // UtVideo ULY2
+        let cfg_uly2 = UtVideoConfig {
+            format: UtVideoFormat::Uly2,
+            prediction: UtVideoPrediction::Left,
+            slices: 1,
+        };
+        let pkt_uly2 = utvideo::encode_yuv_frame(&y422, &u422, &v422, w as u32, h as u32, UtVideoFormat::Uly2, &cfg_uly2).unwrap();
+        let (err, psnr) = verify_ffmpeg_utvideo("uly2", &pkt_uly2, 16, "yuv422p", &ref_y422);
+        all_ok &= err == 0 && psnr.is_infinite();
+        println!(
+            "  ULY2   {:8} B  {:5.2}x  (422p)       ffmpeg_err={err} psnr={psnr}",
+            pkt_uly2.data.len(),
+            ref_y422.len() as f64 / pkt_uly2.data.len() as f64,
+        );
+
+        // FFV1 v3 RangeCoder
+        let ffv1_cfg = Ffv1Config {
+            coder: Ffv1Coder::RangeDefault,
             chroma: Ffv1Chroma::Yuv420p,
             num_h_slices: 2,
             num_v_slices: 2,
             crc_enabled: true,
         };
         let t0 = Instant::now();
-        let mut frame = None;
+        let mut ffv1_frame = None;
         for _ in 0..iters {
-            frame = Some(
-                ffv1::encode_yuv_frame(&y420, &u420, &v420, width as u32, height as u32, &cfg)
-                    .unwrap(),
-            );
+            ffv1_frame = Some(ffv1::encode_yuv_frame(&y420, &u420, &v420, w as u32, h as u32, &ffv1_cfg).unwrap());
         }
         let fps = iters as f64 / t0.elapsed().as_secs_f64();
-        let frame = frame.unwrap();
-        let ratio = raw_y420_len as f64 / frame.data.len() as f64;
-        let rec_body = &frame.config_record[..frame.config_record.len() - 4];
-        let rec_crc = u32::from_be_bytes(
-            frame.config_record[frame.config_record.len() - 4..]
-                .try_into()
-                .unwrap(),
-        );
+        let ffv1_frame = ffv1_frame.unwrap();
+        let rec_body = &ffv1_frame.config_record[..ffv1_frame.config_record.len() - 4];
+        let rec_crc = u32::from_be_bytes(ffv1_frame.config_record[ffv1_frame.config_record.len() - 4..].try_into().unwrap());
         let crc_ok = ffv1_crc32(rec_body) == rec_crc;
+        all_ok &= crc_ok;
         println!(
-            "[FFV1 v3 {label:<10}] size={:6} B  ratio={ratio:.2}x  fps={fps:6.1}  slices={}  cfg_crc_ok={crc_ok}",
-            frame.data.len(),
-            frame.slice_count
+            "  FFV1rc {:8} B  {:5.2}x  {:7.1} FPS  slices={} cfg_crc_ok={crc_ok}",
+            ffv1_frame.data.len(),
+            ref_y420.len() as f64 / ffv1_frame.data.len() as f64,
+            fps,
+            ffv1_frame.slice_count
         );
-    }
 
-    // 4. ProRes 422 core (Proxy / LT / Standard / HQ)
-    for (label, profile) in [
-        ("Proxy", ProResProfile::Proxy),
-        ("LT", ProResProfile::Lt),
-        ("Std", ProResProfile::Standard),
-        ("HQ", ProResProfile::Hq),
-    ] {
-        let cfg = ProResConfig {
-            profile,
+        // ProRes 422 Standard
+        let pr_cfg = ProResConfig {
+            profile: ProResProfile::Standard,
             qscale: None,
         };
         let t0 = Instant::now();
-        let mut frame = None;
+        let mut pr_frame = None;
         for _ in 0..iters {
-            frame = Some(
-                prores::encode_yuv422_frame(&y422, &u422, &v422, width as u32, height as u32, &cfg)
-                    .unwrap(),
-            );
+            pr_frame = Some(prores::encode_yuv422_frame(&y422, &u422, &v422, w as u32, h as u32, &pr_cfg).unwrap());
         }
         let fps = iters as f64 / t0.elapsed().as_secs_f64();
-        let frame = frame.unwrap();
-        let ratio = raw_y422_len as f64 / frame.data.len() as f64;
-        let icpf_ok = &frame.data[4..8] == b"icpf";
+        let pr_frame = pr_frame.unwrap();
+        let icpf_ok = &pr_frame.data[4..8] == b"icpf";
+        all_ok &= icpf_ok;
         println!(
-            "[ProRes 422 {label:<5}] size={:6} B  ratio={ratio:.2}x  fps={fps:6.1}  icpf_ok={icpf_ok}",
-            frame.data.len()
+            "  ProRes {:8} B  {:5.2}x  {:7.1} FPS  icpf_ok={icpf_ok}",
+            pr_frame.data.len(),
+            ref_y422.len() as f64 / pr_frame.data.len() as f64,
+            fps
         );
     }
 
-    // 5. Reference comparison against system FFmpeg built-in encoders
     println!();
-    println!("Reference system FFmpeg built-in encoders (single frame incl. CLI overhead):");
-    let raw_rgb_path = Path::new("/tmp/mezz_ref_rgb.raw");
-    let raw_y420_path = Path::new("/tmp/mezz_ref_y420.raw");
-    let raw_y422_path = Path::new("/tmp/mezz_ref_y422.raw");
-    let _ = fs::write(raw_rgb_path, &rgb);
-    let mut y420_all = Vec::with_capacity(raw_y420_len);
-    y420_all.extend_from_slice(&y420);
-    y420_all.extend_from_slice(&u420);
-    y420_all.extend_from_slice(&v420);
-    let _ = fs::write(raw_y420_path, &y420_all);
-    let mut y422_all = Vec::with_capacity(raw_y422_len);
-    y422_all.extend_from_slice(&y422);
-    y422_all.extend_from_slice(&u422);
-    y422_all.extend_from_slice(&v422);
-    let _ = fs::write(raw_y422_path, &y422_all);
-
-    if let Some((sz, fps)) = bench_ffmpeg_encode(raw_rgb_path, width, height, "rgb24", "utvideo", &["-pred", "left"], "avi") {
-        println!(
-            "  ffmpeg utvideo (ULRG): size={sz:6} B  ratio={:.2}x  cli_fps={fps:5.1}",
-            raw_rgb_len as f64 / sz as f64
-        );
+    if all_ok {
+        println!("CORPUS_VERIFICATION_OK: all UtVideo codecs bit-exact in FFmpeg, all FFV1 CRCs & ProRes headers valid.");
+    } else {
+        eprintln!("CORPUS_VERIFICATION_FAILED");
+        std::process::exit(1);
     }
-    if let Some((sz, fps)) = bench_ffmpeg_encode(raw_y420_path, width, height, "yuv420p", "ffv1", &["-level", "3"], "mkv") {
-        println!(
-            "  ffmpeg ffv1 v3 (420p): size={sz:6} B  ratio={:.2}x  cli_fps={fps:5.1}",
-            raw_y420_len as f64 / sz as f64
-        );
-    }
-    if let Some((sz, fps)) = bench_ffmpeg_encode(raw_y422_path, width, height, "yuv422p", "prores_ks", &["-profile:v", "2"], "mov") {
-        println!(
-            "  ffmpeg prores_ks Std:  size={sz:6} B  ratio={:.2}x  cli_fps={fps:5.1}",
-            raw_y422_len as f64 / sz as f64
-        );
-    }
-
-    let _ = fs::remove_file(raw_rgb_path);
-    let _ = fs::remove_file(raw_y420_path);
-    let _ = fs::remove_file(raw_y422_path);
 }

@@ -342,28 +342,53 @@ fn encode_slice_plane(
     bw: &mut BitWriter,
 ) {
     let mut state = [128u8; 32];
-    for ly in 0..rect.sh {
+    let x0 = rect.x0;
+    let sw = rect.sw;
+    if sw == 0 || rect.sh == 0 {
+        return;
+    }
+
+    // First row of slice (ly == 0): no top neighbor, predict from left.
+    let row0 = &plane[rect.y0 * stride + x0..rect.y0 * stride + x0 + sw];
+    let mut prev_cur = 0i32;
+    for &px in row0 {
+        let cur = i32::from(px);
+        let mut diff = cur - prev_cur;
+        if diff > 127 {
+            diff -= 256;
+        } else if diff < -128 {
+            diff += 256;
+        }
+        match coder {
+            Ffv1Coder::RangeDefault => rc.put_symbol(&mut state, diff, true),
+            Ffv1Coder::GolombRice => put_golomb_rice(bw, diff, 2),
+        }
+        prev_cur = cur;
+    }
+
+    // Interior rows (ly >= 1): fast slice-indexed median predictor.
+    for ly in 1..rect.sh {
         let y = rect.y0 + ly;
-        for lx in 0..rect.sw {
-            let x = rect.x0 + lx;
-            let cur = i32::from(plane[y * stride + x]);
-            let left = if lx > 0 {
-                i32::from(plane[y * stride + x - 1])
-            } else if ly > 0 {
-                i32::from(plane[(y - 1) * stride + x])
-            } else {
-                0
-            };
-            let top = if ly > 0 {
-                i32::from(plane[(y - 1) * stride + x])
-            } else {
-                left
-            };
-            let tl = if lx > 0 && ly > 0 {
-                i32::from(plane[(y - 1) * stride + x - 1])
-            } else {
-                top
-            };
+        let prev_row = &plane[(y - 1) * stride + x0..(y - 1) * stride + x0 + sw];
+        let cur_row = &plane[y * stride + x0..y * stride + x0 + sw];
+
+        // First column (lx == 0): predict from top.
+        let mut left = i32::from(cur_row[0]);
+        let mut tl = i32::from(prev_row[0]);
+        let mut diff0 = left - tl;
+        if diff0 > 127 {
+            diff0 -= 256;
+        } else if diff0 < -128 {
+            diff0 += 256;
+        }
+        match coder {
+            Ffv1Coder::RangeDefault => rc.put_symbol(&mut state, diff0, true),
+            Ffv1Coder::GolombRice => put_golomb_rice(bw, diff0, 2),
+        }
+
+        for lx in 1..sw {
+            let cur = i32::from(cur_row[lx]);
+            let top = i32::from(prev_row[lx]);
             let pred = ffv1_median_pred(left, top, tl);
             let mut diff = cur - pred;
             if diff > 127 {
@@ -375,6 +400,8 @@ fn encode_slice_plane(
                 Ffv1Coder::RangeDefault => rc.put_symbol(&mut state, diff, true),
                 Ffv1Coder::GolombRice => put_golomb_rice(bw, diff, 2),
             }
+            left = cur;
+            tl = top;
         }
     }
 }
