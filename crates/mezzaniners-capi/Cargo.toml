@@ -1,0 +1,13 @@
+[package]
+name = "mezzaniners-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "C ABI layer (libmezzanine.so.0) for mezzaniners"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mezzaniners-core.workspace = true
