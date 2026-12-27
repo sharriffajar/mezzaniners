@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Pure-Rust Mezzanine Video Encoders (FFV1 / ProRes / UtVideo)"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 mezzaniners-core.workspace = true

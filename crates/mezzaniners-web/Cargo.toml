@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Zero-dependency WASM mezzanine encoder comparator for mezzaniners"
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
